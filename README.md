@@ -1,0 +1,319 @@
+# inbox-exec
+
+**一句话定位：给你的 AI 助手一个终端——不用 SSH，不用借 IDE。**
+
+`inbox-exec` 是一个跑在 macOS 上的「文件夹信箱」执行器：把一个 `.sh` 脚本投进 `~/inbox-exec/inbox/`，它就自动执行；几秒后，去 `~/inbox-exec/out/` 读回结果。仅此而已——没有服务器、没有监听端口、没有网络协议。
+
+> English version below the Chinese text.
+
+---
+
+## 这是什么
+
+`inbox-exec` 由一小段 Hammerspoon（Lua）配置驱动。Hammerspoon 盯着一个文件夹：
+
+- 新的 `.sh` 文件出现在 `inbox/` 里 → 等它写完 → 用 `/bin/bash` 执行；
+- 标准输出和错误输出实时写进 `out/` 里同名的 `.log` 文件；
+- 执行完，脚本本身移进 `done/` 归档，全过程记进 `executor.log`。
+
+它执行的是**你自己的机器、你自己的登录会话、你自己的权限**下的命令——就像你亲手在终端里敲，只是敲的人换成了投递文件的那个程序或 AI 助手。
+
+## 使用场景（这个项目为什么存在）
+
+现在很多 AI 助手（Muse 等）已经能读写你电脑上的文件、能操作应用界面，却**没有一条干净的命令执行通道**。文件通道和命令通道之间，隔着一道很别扭的缝：
+
+**土办法一：借 IDE 的集成终端。** 让助手去 Kiro、Antigravity、Cursor 这类 IDE 里开终端敲命令。问题一堆：
+
+- 得一直开着一个沉重的 IDE，只为借它一个终端；
+- 合成输入靠焦点，焦点被别的窗口抢走，命令就会落进错误的窗口；
+- 输入是串行的、容易吞字、串行，长命令和多行脚本尤其难受；
+- IDE 窗口一关、会话一断，通道就没了；
+- 你亲眼看着「自己的编辑器在自己动」，观感和信任都很差。
+
+**土办法二：上 SSH / Tailscale。** 给助手开一条正经远程通道。能用是能用，但代价是：装服务、配钥匙、维护网络可达性、操心暴露面——为了在一台**就摆在你面前、你已经登录着**的机器上跑几条命令，这套东西太重了。
+
+**`inbox-exec` 的答案：** 助手本来就能写文件，那就让它**把命令写成文件**。
+
+1. 助手把要跑的命令写成一个 `.sh` 脚本，投进 `inbox/`；
+2. 本机执行器自动把它跑掉，结果写进 `out/`；
+3. 助手读回 `out/` 里的日志，继续干活。
+
+人不用守着，IDE 不用开着，钥匙不用配。通道的全部复杂度，就是一个文件夹。
+
+## 工作原理
+
+### 目录结构
+
+```text
+~/inbox-exec/
+├── inbox/          # 投递口：把 .sh 脚本放这里（隐藏文件与非 .sh 不理）
+│   └── hello.sh
+├── out/            # 结果：每个脚本一份同名日志（hello.sh → hello.log）
+│   └── hello.log
+├── done/           # 归档：执行过的脚本原件都在这里，可审计
+│   └── hello.sh
+└── executor.log    # 执行器账本：启动 / 开始 / 完成 / 超时，全程记账
+```
+
+### 执行时序
+
+```text
+投递方                inbox/              执行器                 out/           done/
+  │  写 hello.sh        │                     │                     │              │
+  │ ───────────────────▶│                     │                     │              │
+  │                     │  目录变化通知        │                     │              │
+  │                     │ ───────────────────▶│                     │              │
+  │                     │        两次扫描大小不变 = 写完了            │              │
+  │                     │                     │── /bin/bash 执行 ──▶│ 实时写日志    │
+  │                     │                     │   完成，exit 码附在日志尾            │
+  │                     │                     │── 移脚本原件 ──────────────────────▶│
+  │  读 hello.log       │                     │                     │              │
+  │ ◀─────────────────────────────────────────│                     │              │
+```
+
+关键机制，如实说明：
+
+- **触发**：目录监视（path watcher）感知到 `inbox/` 变化后触发一次扫描；另有一个每 2 秒的定时扫描兜底，监视漏了也不会丢件。
+- **写完检测**：扫描时先记下文件大小；**下一次扫描发现大小没变**，才认定文件已经写完、可以执行。避免读到写了一半的脚本。
+- **串行执行**：一次只跑一个脚本。正在忙时，新投的脚本在 `inbox/` 里排队，不并发、不抢资源。
+- **超时**：单个脚本最长跑 **10 分钟（600 秒）**，到点强制终止，并在日志里记一笔 `timeout-kill`。
+- **执行方式**：用 `/bin/bash <脚本路径>` 直接执行，不经过任何网络与远程协议。
+- **日志格式**：`executor.log` 每行一条，前缀为本地时间：
+
+```text
+YYYY-MM-DD HH:MM:SS executor started
+YYYY-MM-DD HH:MM:SS start hello.sh
+YYYY-MM-DD HH:MM:SS done hello.sh exit=0
+YYYY-MM-DD HH:MM:SS timeout-kill stuck.sh
+```
+
+`out/<名字>.log` 的头尾各有一行标记，中间是脚本的全部 stdout + stderr：
+
+```text
+=== hello.sh started YYYY-MM-DD HH:MM:SS ===
+<脚本输出>
+=== exit 0 at YYYY-MM-DD HH:MM:SS ===
+```
+
+## 快速安装
+
+前置条件：一台 macOS、一个已登录的日常用户账户。安装全程不需要管理员密码（除非你的系统策略另有要求）。
+
+```bash
+git clone https://github.com/Mtxxx-droid/inbox-exec.git
+cd inbox-exec
+./install.sh
+```
+
+`install.sh` 会一步步做这些事，每一步都会打印出来，不会静默改你的系统：
+
+1. **检查环境**：确认是 macOS，确认家目录可写。
+2. **安装 Hammerspoon**（唯一的外部依赖）：本机已有就跳过；有 Homebrew 就用 `brew install --cask hammerspoon`；都没有，就从 Hammerspoon 官方发布页下载 `.app` 装进 `/Applications`。
+3. **建目录**：创建 `~/inbox-exec/` 及 `inbox/`、`out/`、`done/` 三个子目录。
+4. **装执行器配置**：把执行器代码以「带起止标记的托管段」形式写入 `~/.hammerspoon/init.lua`——**改之前先备份原文件**；你原有的 Hammerspoon 配置原样保留，托管段之外一个字不动。重复运行安装脚本只会更新托管段，不会叠两份。
+5. **启动**：把 Hammerspoon 设为登录项并启动它，让新配置生效；若 macOS 弹出首次打开确认之类的系统框，按系统提示确认即可。
+6. **授权与自检提示**：安装脚本会打开「辅助功能」设置页——**给 Hammerspoon 的辅助功能授权必须由你本人在系统设置里点开**，这是 macOS 的规定，任何软件都替不了。最后脚本会打印用法说明；照下方「怎么用」的例子投一个测试脚本、读回结果，通了就是装好了。
+
+### 卸载
+
+```bash
+./uninstall.sh
+```
+
+卸载会移除 `init.lua` 里的托管段、`~/.hammerspoon/inbox-exec.lua` 模块文件、Hammerspoon 的登录项与 `~/inbox-exec/` 运行目录。**注意**：`done/` 里的脚本归档和 `out/` 里的日志也会随之删除——想留审计记录的话，先把整个 `~/inbox-exec/` 拷走再卸载。Hammerspoon 本体不归本项目卸载管（别的工具可能也在用它），如需删除请自行处理。
+
+## 怎么用
+
+投一个脚本：
+
+```bash
+cat > ~/inbox-exec/inbox/hello.sh <<'EOF'
+#!/bin/bash
+echo "hello from inbox-exec"
+date
+hostname
+EOF
+```
+
+等几秒（写完检测 + 扫描间隔），读回结果：
+
+```bash
+cat ~/inbox-exec/out/hello.log
+```
+
+你会看到类似：
+
+```text
+=== hello.sh started 2026-01-01 12:00:00 ===
+hello from inbox-exec
+Thu Jan  1 12:00:00 ... 2026
+<your-mac-name>
+=== exit 0 at 2026-01-01 12:00:00 ===
+```
+
+用完确认三件事：
+
+- `~/inbox-exec/done/hello.sh` —— 脚本原件已归档；
+- `~/inbox-exec/executor.log` —— 有对应的 `start` / `done ... exit=0` 两行；
+- `inbox/` 已空 —— 没有积压。
+
+**小提示**：同名脚本重复投递会覆盖同名 `.log`。想保留每一份结果，给脚本起带时间戳的唯一名字，例如 `check-20260101-120000.sh`。
+
+## 与其他方案对比
+
+| 维度 | 借 IDE 集成终端 | SSH | Tailscale + SSH | **inbox-exec** |
+|---|---|---|---|---|
+| 依赖 | 一个装好的 IDE | sshd + 钥匙 | Tailscale 账号/客户端 + sshd + 钥匙 | Hammerspoon |
+| 重量 | 重：IDE 常驻 | 中：常驻服务 + 配置 | 重：网络层 + 服务 + 配置 | **轻：一段 Lua 配置** |
+| 稳定性 | 差：靠焦点与合成输入，窗口关了就断 | 好 | 好（网络通时） | **好：文件落盘即算数，与窗口无关** |
+| 暴露面 | IDE 本身 | 网络端口 | 尾网内的服务 | **无监听端口；但 inbox 目录即执行权（见 SECURITY.md）** |
+| 审计 | 差：敲过什么全靠回忆 | 中：靠 shell 历史 | 中 | **好：脚本原件 + 输出 + 账本全量留档** |
+| 适用 | 临时救急 | 远程机器、正经运维 | 跨网络的自有设备 | **本机、已登录、助手已有文件通道** |
+
+## 开发故事
+
+这个项目是在一个晚上被现实逼出来的，过程如实记录：
+
+1. 起初走的是「借终端」路线：让 AI 助手借用 Kiro 的集成终端跑命令。屡屡出事——焦点被别的窗口抢走、命令落错地方、输入串扰。助手明明有文件通道，却要隔着一个 IDE 的窗口「敲键盘」，这条路本身就不对。
+2. 接着试了 Tailscale + SSH 的正经方案：装好了客户端，却卡在官方服务维护期的只读状态，设备批准过不了——远水救不了近火。
+3. 于是换思路：既然助手能写文件，那就**用文件当通道**。当晚用 Hammerspoon 的文件夹监视 + 定时扫描拼出第一版，端到端实测：一支测试脚本投进去，**约 6 秒**后结果就躺在 `out/` 里了。没有窗口、没有焦点、没有钥匙。
+4. 当晚还交了一笔学费：曾试图用 Hammerspoon 的命令行工具（`hs` CLI）给它送指令，结果一个 CLI 进程挂死、把执行队列堵了好几分钟。自此定下规矩——**给 Hammerspoon 送东西走它的配置与控制台，不走 CLI**；本项目本身则只靠「文件投递 + 定时扫描」，不依赖任何额外的指令通道。
+
+## 已知限制
+
+- **电脑必须开着、且你已登录**。Hammerspoon 跑在你的登录会话里；合盖睡眠、注销、关机时，脚本只会躺在 `inbox/` 里等，不会自己醒来执行。
+- **只认 `.sh`**。`inbox/` 里的其他文件（包括隐藏文件）会被忽略，不会报错，也不会执行。
+- **串行执行**。一次一个脚本；一个脚本挂住，后面的全部排队——唯一的兜底是 10 分钟超时强杀。投长任务前请想清楚它会不会堵住后面的活。
+- **结果靠轮询读回**。没有推送通知；投递方要自己去 `out/` 看日志（或看 `executor.log` 的 `done` 行）确认完成。
+- **同名覆盖**。同名脚本的 `out` 日志会被新一次执行覆盖，见「怎么用」里的唯一命名提示。
+- **仅 macOS**。依赖 Hammerspoon，没有 Windows / Linux 版本。
+
+## 安全
+
+**先读 [SECURITY.md](SECURITY.md)，再决定装不装。** 一句话版本：谁能往 `inbox/` 写文件，谁就能在你的机器上以你的身份跑任意命令。这个工具只适用于你自己的机器，绝不要把 `inbox/` 放进任何网盘或共享同步目录。
+
+## 免责与许可
+
+- 本项目与 Meta、Anthropic、Hammerspoon 以及文中提到的任何 IDE / 服务均无隶属关系，是独立的个人开源工具；「Muse」等名称仅用于描述使用场景。
+- 本项目按现状提供，不附带任何担保；用它在你机器上执行了什么命令，后果由你自负——好在每一支脚本和每一次输出都有全量留档可查。
+- 许可证：[MIT](LICENSE)。
+
+---
+
+# inbox-exec (English)
+
+**A terminal for your AI assistant — no SSH, no borrowed IDE.**
+
+`inbox-exec` is a folder-mailbox command executor for macOS. Drop a `.sh` script into `~/inbox-exec/inbox/` and it runs automatically; seconds later, read the result from `~/inbox-exec/out/`. That's it — no server, no listening port, no network protocol.
+
+## What it is
+
+A small piece of Hammerspoon (Lua) configuration watches one folder:
+
+- A new `.sh` file lands in `inbox/` → the executor waits until the file is fully written → runs it with `/bin/bash`;
+- stdout and stderr stream into a same-named `.log` in `out/`;
+- When finished, the script itself is archived into `done/`, and everything is recorded in `executor.log`.
+
+Commands run **on your machine, in your login session, with your privileges** — exactly as if you typed them in a terminal yourself, except the "typing" is a file drop.
+
+## Why it exists
+
+Many AI assistants today can read and write files on your computer and drive app UIs, yet have **no clean way to run a command**. The usual workarounds are both awkward:
+
+- **Borrowing an IDE's integrated terminal** (Kiro, Antigravity, Cursor, …): you keep a heavy IDE open just for its terminal; synthetic keystrokes depend on window focus and land in the wrong window when focus is stolen; input is serial and lossy; close the IDE and the channel is gone.
+- **SSH / Tailscale**: works, but means running a service, managing keys, and maintaining network reachability — a lot of machinery to run a few commands on a machine that is *right in front of you and already logged in*.
+
+`inbox-exec` uses the channel the assistant already has — files. The assistant writes the command as a script into `inbox/`; the executor runs it and writes the result to `out/`; the assistant reads it back. No babysitting, no IDE, no keys.
+
+## How it works
+
+```text
+~/inbox-exec/
+├── inbox/          # drop .sh scripts here (hidden files and non-.sh are ignored)
+├── out/            # one .log per script: hello.sh → hello.log
+├── done/           # archive of every executed script, for audit
+└── executor.log    # ledger: started / start / done / timeout-kill
+```
+
+- **Trigger**: a path watcher on `inbox/`, backed by a scan every 2 seconds so nothing is missed.
+- **Write-completion detection**: a file's size is recorded on one scan; only when the size is unchanged on the next scan is the file considered fully written and executed.
+- **Serial execution**: one script at a time; new arrivals queue in `inbox/`.
+- **Timeout**: a single script may run at most **10 minutes (600 s)**, then it is terminated and a `timeout-kill` line is logged.
+- **Execution**: `/bin/bash <script>` directly — no network, no remote protocol.
+- **Logs**: `out/<name>.log` wraps the script's full stdout + stderr between `=== <name> started ... ===` and `=== exit <code> at ... ===` markers; `executor.log` keeps one timestamped line per event.
+
+## Install
+
+Requires macOS and a logged-in user account.
+
+```bash
+git clone https://github.com/Mtxxx-droid/inbox-exec.git
+cd inbox-exec
+./install.sh
+```
+
+`install.sh` prints every step it takes:
+
+1. Sanity-checks macOS and a writable home directory.
+2. Installs **Hammerspoon** (the only external dependency): skipped if present; via Homebrew if available; otherwise downloads the official `.app` into `/Applications`.
+3. Creates `~/inbox-exec/` with `inbox/`, `out/`, and `done/`.
+4. Installs the executor into `~/.hammerspoon/init.lua` as a clearly marked managed block — **backing up your existing file first** and leaving the rest of your Hammerspoon config untouched. Re-running the installer only updates the managed block.
+5. Registers Hammerspoon as a login item and starts it so the new config takes effect. If macOS shows a first-launch confirmation, follow the system prompt.
+6. Opens the Accessibility settings pane and prints usage notes: **granting Hammerspoon Accessibility access is a click only you can make** — macOS reserves it for the user, and no installer can do it for you. Then run the smoke test under Usage to verify end-to-end.
+
+Uninstall with `./uninstall.sh`: it removes the managed block from `init.lua`, the `~/.hammerspoon/inbox-exec.lua` module, the Hammerspoon login item, and the `~/inbox-exec/` runtime directory — including the `done/` and `out/` archives, so copy them away first if you want to keep the audit trail. Hammerspoon itself is not removed (other tools may use it).
+
+## Usage
+
+```bash
+cat > ~/inbox-exec/inbox/hello.sh <<'EOF'
+#!/bin/bash
+echo "hello from inbox-exec"
+date
+hostname
+EOF
+
+# a few seconds later:
+cat ~/inbox-exec/out/hello.log
+```
+
+Tip: reusing a script name overwrites its previous `.log`. Use unique, timestamped names (e.g. `check-20260101-120000.sh`) when you need to keep every result.
+
+## Compared with the alternatives
+
+| | IDE terminal borrowing | SSH | Tailscale + SSH | **inbox-exec** |
+|---|---|---|---|---|
+| Dependencies | A full IDE | sshd + keys | Tailscale account/client + sshd + keys | Hammerspoon |
+| Weight | Heavy: IDE always open | Medium: a running service | Heavy: network layer + service | **Light: one Lua config block** |
+| Reliability | Fragile: focus & synthetic input; dies with the window | Good | Good (when network is up) | **Good: a file on disk is the contract** |
+| Exposure | The IDE itself | A network port | Services inside your tailnet | **No listening port — but write access to `inbox/` *is* code execution (see SECURITY.md)** |
+| Audit trail | Poor: memory and shell history | Partial | Partial | **Full: script, output, and ledger are all kept** |
+| Best for | Emergencies | Remote machines, real ops | Your devices across networks | **Local, logged-in machine where the assistant already has file access** |
+
+## How it came to be
+
+Built in one evening, out of frustration:
+
+1. The first approach borrowed Kiro's integrated terminal for an AI assistant. It kept going wrong — focus stolen by other windows, commands landing in the wrong place, garbled input. An assistant that can write files shouldn't have to "type" through an IDE window.
+2. The grown-up alternative, Tailscale + SSH, was set up next — and stalled on the provider's maintenance read-only state, which blocked device approval. 
+3. So the channel became the file system itself: Hammerspoon folder watching plus a polling scan. First end-to-end test: a script dropped into `inbox/` had its result sitting in `out/` **about 6 seconds** later. No windows, no focus, no keys.
+4. One lesson was paid for that night: a hung `hs` CLI process once blocked the execution queue for minutes. Rule since then — talk to Hammerspoon through its config and console, not the CLI; and this project deliberately depends on nothing but file drops plus a timer.
+
+## Known limitations
+
+- **The machine must be awake and you must be logged in.** Hammerspoon lives in your login session; scripts dropped while the Mac is asleep or logged out simply wait in `inbox/`.
+- **`.sh` only.** Anything else in `inbox/` (including hidden files) is ignored.
+- **Serial execution.** One stuck script blocks the queue; the only safety net is the 10-minute timeout kill.
+- **Poll to get results.** No push notifications — check `out/` or the `done` lines in `executor.log`.
+- **Same name, overwritten log.** See the unique-naming tip under Usage.
+- **macOS only.** Built on Hammerspoon; no Windows/Linux version.
+
+## Security
+
+**Read [SECURITY.md](SECURITY.md) before installing.** The one-line version: anyone who can write to `inbox/` can run arbitrary commands on your machine, as you. Use it only on your own machine, and never put `inbox/` inside a synced or shared folder.
+
+## Disclaimer & license
+
+- Independent personal open-source project; not affiliated with Meta, Anthropic, Hammerspoon, or any IDE or service mentioned. Product names are used only to describe the use case.
+- Provided as-is, without warranty. What gets executed on your machine is your responsibility — the full script and output archives exist precisely so you can audit it.
+- License: [MIT](LICENSE).
