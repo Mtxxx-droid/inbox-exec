@@ -52,6 +52,8 @@
 │   └── hello.log
 ├── done/           # 归档：执行过的脚本原件都在这里，可审计
 │   └── hello.sh
+├── claims/         # 认领标记：脚本开跑先落标记，启动对账防重跑
+├── heartbeat.txt   # 心跳：每 30 秒更新（时间戳 / busy / current 三字段）
 └── executor.log    # 执行器账本：启动 / 开始 / 完成 / 超时，全程记账
 ```
 
@@ -76,7 +78,10 @@
 - **触发**：目录监视（path watcher）感知到 `inbox/` 变化后触发一次扫描；另有一个每 2 秒的定时扫描兜底，监视漏了也不会丢件。
 - **写完检测**：扫描时先记下文件大小；**下一次扫描发现大小没变**，才认定文件已经写完、可以执行。避免读到写了一半的脚本。
 - **串行执行**：一次只跑一个脚本。正在忙时，新投的脚本在 `inbox/` 里排队，不并发、不抢资源。
-- **超时**：单个脚本最长跑 **10 分钟（600 秒）**，到点强制终止，并在日志里记一笔 `timeout-kill`。
+- **超时**：单个脚本最长跑 **10 分钟（600 秒）**，到点强制终止，并在日志里记一笔 `timeout-kill`。超时定时器**绑定具体任务实例**：到点先核对身份才动手，不会误杀已经接棒的下一个任务；终止走**进程树两级击杀**（先 SIGTERM、宽限后升级 SIGKILL），另有 **630 秒看门狗**——任务占用超过硬上限就强制复位队列，挂死的子进程堵不住队，队列可自恢复。
+- **认领与启动对账**：脚本开跑前先在 `claims/` 落认领标记；执行器重载/重启时对账，未收尾的脚本记 `orphaned` 并移入 `done/`，不直接重跑——重载不丢账、非幂等脚本不被重复执行。
+- **心跳与判活**：执行器每 30 秒写一次 `heartbeat.txt`（时间戳、`busy` 是否在跑、`current` 当前脚本名；行式可能是单行或 `key=value` 多行，字段口径一致）。投递前先判活：心跳时间戳在 **60 秒内**更新过才算活着；新鲜且 `busy=false` 是空闲可投；新鲜且 `busy=true` 看 `current=` 是谁在跑、跑了多久；心跳过期说明执行器停摆，先重载配置再投递，不要盲投堆积。**投递成功 ≠ 已执行**：完成与否以 `out/` 日志的新鲜时间戳 + `executor.log` 的 `start`/`done` 行为准（注意 `out` 日志的 exit 标记后可能还有迟到的缓冲输出，别假设 exit 行是最后一行）。
+- **探针/诊断脚本限界**：串行队列里一支卡住的只读探针和一支卡住的写任务代价相同。禁止无界 `find` 全家目录、全盘扫描类命令进队列；诊断脚本自带超时、只查已知路径、输出先落文件。
 - **执行方式**：用 `/bin/bash <脚本路径>` 直接执行，不经过任何网络与远程协议。
 - **日志格式**：`executor.log` 每行一条，前缀为本地时间：
 
@@ -189,6 +194,7 @@ Thu Jan  1 12:00:00 ... 2026
 - **复用已有通道，不新开通道**：谁本来就能写文件，谁就能派活。不需要新开端口、新配钥匙、新维护一条网络可达性——通道的复杂度等于一个文件夹。
 - **落盘即契约**：任务原件、输出、退出码都落盘，可审计、可重放、失败可定位；不靠窗口焦点和合成输入这类易碎的隐式状态。
 - **把不确定性关进机制里**：写完检测（大小两次不变才执行）、串行排队、超时强杀——分别对付「读到半截文件」「并发抢资源」「一个任务挂死堵全队」。
+- **通道健康与任务健康是两件事**：必须有独立于任务的心跳信号，区分「执行器死了」和「某个 job 卡住了」——没有心跳时两种故障长得一模一样，处置却完全相反（重载配置 vs 等超时/杀 job）。诊断动作本身也是任务，同样受串行与超时约束：探针限界（已知路径、自带超时、禁无界扫描）与主任务同规矩。心跳只证明执行器活着，不证明 job 在推进（`busy=true` 且 `current` 不变超过超时阈值仍要靠超时强杀）；心跳文件被同步盘/共享目录放大时时间戳不可信；机器睡眠时心跳过期是正常态，不能据此判故障重启。判活阈值取心跳间隔的 2 倍（本项目 30 秒心跳 → 60 秒判活）。
 
 ### 2. 场景族
 
@@ -228,7 +234,7 @@ Thu Jan  1 12:00:00 ... 2026
 - **电脑必须开着、且你已登录**。Hammerspoon 跑在你的登录会话里；合盖睡眠、注销、关机时，脚本只会躺在 `inbox/` 里等，不会自己醒来执行。
 - **只认 `.sh`**。`inbox/` 里的其他文件（包括隐藏文件）会被忽略，不会报错，也不会执行。
 - **串行执行**。一次一个脚本；一个脚本挂住，后面的全部排队——唯一的兜底是 10 分钟超时强杀。投长任务前请想清楚它会不会堵住后面的活。
-- **结果靠轮询读回**。没有推送通知；投递方要自己去 `out/` 看日志（或看 `executor.log` 的 `done` 行）确认完成。
+- **结果靠轮询读回**。没有推送通知；投递方先看 `heartbeat.txt` 判活，再去 `out/` 看日志（或看 `executor.log` 的 `done` 行）确认完成。
 - **同名覆盖**。同名脚本的 `out` 日志会被新一次执行覆盖，见「怎么用」里的唯一命名提示。
 - **仅 macOS**。依赖 Hammerspoon，没有 Windows / Linux 版本。
 
@@ -276,13 +282,18 @@ Many AI assistants today can read and write files on your computer and drive app
 ├── inbox/          # drop .sh scripts here (hidden files and non-.sh are ignored)
 ├── out/            # one .log per script: hello.sh → hello.log
 ├── done/           # archive of every executed script, for audit
+├── claims/         # claim markers: written before a script runs; startup reconciliation prevents re-runs
+├── heartbeat.txt   # heartbeat: refreshed every 30 s (timestamp / busy / current)
 └── executor.log    # ledger: started / start / done / timeout-kill
 ```
 
 - **Trigger**: a path watcher on `inbox/`, backed by a scan every 2 seconds so nothing is missed.
 - **Write-completion detection**: a file's size is recorded on one scan; only when the size is unchanged on the next scan is the file considered fully written and executed.
 - **Serial execution**: one script at a time; new arrivals queue in `inbox/`.
-- **Timeout**: a single script may run at most **10 minutes (600 s)**, then it is terminated and a `timeout-kill` line is logged.
+- **Timeout**: a single script may run at most **10 minutes (600 s)**, then it is terminated and a `timeout-kill` line is logged. The timeout timer is **bound to the specific job instance** — it verifies identity before acting, so it never kills the next job that already took over. Termination is a **two-stage process-tree kill** (SIGTERM, then SIGKILL after a grace period), plus a **630 s watchdog**: if a job holds the queue past the hard limit, the queue is force-reset, so a hung child process cannot block the queue — it recovers on its own.
+- **Claims and startup reconciliation**: before a script runs, a claim marker is written to `claims/`. On reload/restart the executor reconciles: unfinished scripts are logged as `orphaned` and moved to `done/`, never re-run directly — no lost accounting, no duplicate execution of non-idempotent scripts.
+- **Heartbeat and liveness**: every 30 s the executor writes `heartbeat.txt` (timestamp, `busy`, `current` script name; the layout may be a single line or `key=value` lines — the fields are the contract). Check liveness before submitting: a timestamp updated within **60 s** means alive; fresh + `busy=false` means idle, safe to submit; fresh + `busy=true` — look at `current=` to see what is running and for how long; a stale heartbeat means the executor is down — reload its config first, don't pile up submissions blindly. **Submitted ≠ executed**: completion is proven by a fresh `out/` log timestamp plus the `start`/`done` lines in `executor.log` (note: late buffered output may appear after the exit marker in an `out` log — don't assume the exit line is last).
+- **Bound your probe/diagnostic scripts**: in a serial queue, a stuck read-only probe costs exactly as much as a stuck write job. No unbounded `find` over the home directory or full-disk scans in the queue; diagnostics carry their own timeout, check known paths only, and write output to a file first.
 - **Execution**: `/bin/bash <script>` directly — no network, no remote protocol.
 - **Logs**: `out/<name>.log` wraps the script's full stdout + stderr between `=== <name> started ... ===` and `=== exit <code> at ... ===` markers; `executor.log` keeps one timestamped line per event.
 
@@ -353,6 +364,7 @@ This project is one instance of a transferable pattern, in four parts:
 - **Reuse a channel you already have**: whoever can write files can submit work. No new port, no new keys, no new network reachability to maintain — the whole channel is one folder.
 - **On disk = contract**: task, output, and exit code are all persisted, so everything is auditable, replayable, and debuggable — no fragile implicit state like window focus or synthetic keystrokes.
 - **Contain uncertainty with mechanisms**: write-completion detection (size unchanged across two scans), serial queueing, and timeout kills handle half-written files, resource contention, and one stuck task blocking the queue.
+- **Channel health and job health are different things**: you need a heartbeat signal independent of any job to tell "the executor is dead" from "one job is stuck" — without it the two failures look identical while demanding opposite responses (reload the config vs wait for the timeout / kill the job). Diagnostics are jobs too, bound by the same serial and timeout rules: bound your probes (known paths, own timeout, no unbounded scans). A heartbeat only proves the executor is alive, not that a job is progressing (`busy=true` with an unchanged `current` past the timeout still needs the timeout kill); timestamps are untrustworthy if the heartbeat file is amplified by a sync/shared folder; a stale heartbeat while the machine sleeps is normal, not a fault to restart over. Set the liveness threshold to twice the heartbeat interval (here: 30 s heartbeat → 60 s liveness).
 
 ### 2. Scenario family
 
@@ -371,7 +383,7 @@ Don't use this pattern, or harden it first, when: the task needs **real-time int
 - **The machine must be awake and you must be logged in.** Hammerspoon lives in your login session; scripts dropped while the Mac is asleep or logged out simply wait in `inbox/`.
 - **`.sh` only.** Anything else in `inbox/` (including hidden files) is ignored.
 - **Serial execution.** One stuck script blocks the queue; the only safety net is the 10-minute timeout kill.
-- **Poll to get results.** No push notifications — check `out/` or the `done` lines in `executor.log`.
+- **Poll to get results.** No push notifications — check `heartbeat.txt` for liveness first, then `out/` or the `done` lines in `executor.log`.
 - **Same name, overwritten log.** See the unique-naming tip under Usage.
 - **macOS only.** Built on Hammerspoon; no Windows/Linux version.
 
