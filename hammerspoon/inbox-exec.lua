@@ -39,6 +39,7 @@ local CONFIG = {
   killGrace = 5,                             -- 超时后 SIGTERM 的宽限期（秒），过后升级 SIGKILL
   watchdogMargin = 25,                       -- 看门狗硬上限 = timeout + killGrace + 本余量（秒）
   watchdogInterval = 5,                      -- 看门狗巡查间隔（秒）
+  heartbeatInterval = 30,                    -- 心跳文件写入间隔（秒）
 }
 
 local EXEC_ROOT = CONFIG.root
@@ -47,6 +48,7 @@ local EXEC_DONE = EXEC_ROOT .. "/done"
 local EXEC_OUT = EXEC_ROOT .. "/out"
 local EXEC_CLAIMS = EXEC_ROOT .. "/claims"
 local EXEC_LOG = EXEC_ROOT .. "/executor.log"
+local EXEC_HEARTBEAT = EXEC_ROOT .. "/heartbeat.txt"
 local EXEC_TIMEOUT = CONFIG.timeout
 local EXEC_KILL_GRACE = CONFIG.killGrace
 local EXEC_HARD_LIMIT = CONFIG.timeout + CONFIG.killGrace + CONFIG.watchdogMargin
@@ -64,6 +66,18 @@ local execJobSeq = 0
 local function execLog(msg)
   local f = io.open(EXEC_LOG, "a")
   if f then f:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. msg .. "\n"); f:close() end
+end
+
+-- 心跳：固定间隔把「执行器还活着」写进 heartbeat.txt，
+-- 含时间戳、是否忙碌、当前任务名，供投递方投前探活与健康巡检读取
+local function execHeartbeat()
+  local f = io.open(EXEC_HEARTBEAT, "w")
+  if f then
+    f:write(string.format("timestamp=%s\nbusy=%s\ncurrent=%s\n",
+      os.date("%Y-%m-%d %H:%M:%S"), tostring(execBusy),
+      (execCurrent and execCurrent.name) or ""))
+    f:close()
+  end
 end
 
 -- 脚本内容的 sha256（读不到文件时返回占位串，不阻断执行）
@@ -302,5 +316,7 @@ INBOX_EXEC.watcher = hs.pathwatcher.new(EXEC_INBOX, function() hs.timer.doAfter(
 INBOX_EXEC.watcher:start()
 INBOX_EXEC.scanner = hs.timer.doEvery(CONFIG.scanInterval, execScan)
 INBOX_EXEC.watchdog = hs.timer.doEvery(CONFIG.watchdogInterval, execWatchdog)
+INBOX_EXEC.heartbeat = hs.timer.doEvery(CONFIG.heartbeatInterval, execHeartbeat)
+execHeartbeat()
 execLog("executor started")
 hs.printf("inbox-exec: folder executor loaded (root=%s)", EXEC_ROOT)
