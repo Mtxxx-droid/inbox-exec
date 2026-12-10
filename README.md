@@ -1,4 +1,4 @@
-# inbox-exec
+# 脚本值班员（inbox-exec）
 
 **一句话定位：给你的 AI 助手一个终端——不用 SSH，不用借 IDE。**
 
