@@ -179,6 +179,50 @@ Thu Jan  1 12:00:00 ... 2026
 3. 于是换思路：既然助手能写文件，那就**用文件当通道**。当晚用 Hammerspoon 的文件夹监视 + 定时扫描拼出第一版，端到端实测：一支测试脚本投进去，**约 6 秒**后结果就躺在 `out/` 里了。没有窗口、没有焦点、没有钥匙。
 4. 当晚还交了一笔学费：曾试图用 Hammerspoon 的命令行工具（`hs` CLI）给它送指令，结果一个 CLI 进程挂死、把执行队列堵了好几分钟。自此定下规矩——**给 Hammerspoon 送东西走它的配置与控制台，不走 CLI**；本项目本身则只靠「文件投递 + 定时扫描」，不依赖任何额外的指令通道。
 
+## 经验泛化：这套办法还能用在哪
+
+本项目不只是一个执行器，更是一个可迁移的模式。把经验抽成四段，换个场景照样成立：
+
+### 1. 原理
+
+- **用文件夹信箱解耦命令通道**：投递方与执行方从不直接对话，只共享一个目录契约——`inbox/` 投递、`out/` 回执、`done/` 归档、账本记全程。两边各自独立，任何一边重启、换实现，契约不变。
+- **复用已有通道，不新开通道**：谁本来就能写文件，谁就能派活。不需要新开端口、新配钥匙、新维护一条网络可达性——通道的复杂度等于一个文件夹。
+- **落盘即契约**：任务原件、输出、退出码都落盘，可审计、可重放、失败可定位；不靠窗口焦点和合成输入这类易碎的隐式状态。
+- **把不确定性关进机制里**：写完检测（大小两次不变才执行）、串行排队、超时强杀——分别对付「读到半截文件」「并发抢资源」「一个任务挂死堵全队」。
+
+### 2. 场景族
+
+同一原理覆盖一整族问题，区别只在投递方和载荷：
+
+| 场景 | 投递方 | 载荷例子 |
+|---|---|---|
+| AI 助手远程执行（本项目） | 能写文件、不能跑命令的助手 | `.sh` 脚本 |
+| 文件到达触发自动化 | 导出/下载/同步工具 | 待转码的视频、待导入的数据文件 |
+| 跨工具桥接 | 只会写文件的工具 A | 给只会跑命令的工具 B 的任务单 |
+| 人机交接与审批队列 | 人或上游系统 | 待确认后才执行的批处理单 |
+| 离线排队 | 随时投递、机器醒了再跑 | 夜间备份、报表生成 |
+| 审计型批处理 | 定时或手动投递 | 每份输入一份输出、全程留档的任务 |
+
+### 3. 路径变体
+
+换实现时，下面每一项都可以替换，原理不变：
+
+- **监视方式**：目录监视（path watcher）+ 定时扫描兜底（本项目）；或 launchd `WatchPaths`、systemd `.path`、inotify、纯轮询。
+- **载荷格式**：可执行脚本（最灵活、风险最高）；或结构化任务单（如 JSON）+ 执行器内置白名单动作（更安全，适合投递方不可全信时）；或待处理文件本身。
+- **执行策略**：串行（简单可预测）或限并发；加优先级、超时、失败重试；用唯一命名/幂等键防重复执行。
+- **回执方式**：同名日志文件（本项目）；或状态文件、心跳文件、系统通知、写回数据库。
+- **部署位置**：本机登录会话（本项目）；或常开的服务器、NAS、容器挂载卷——位置决定「机器睡了还能不能跑」。
+
+### 4. 失效边界
+
+这些情况下别用这套模式，或必须先补强：
+
+- **需要实时交互**：流式输出、交互式终端（TTY）、中途要人确认的任务——信箱是异步的，硬套只会别扭。
+- **投递目录不可信**：能写 `inbox/` 就等于能以你的身份跑任意命令。目录一旦进了网盘/共享同步，等于把执行权发给所有能写的人；此时必须改用白名单任务单、签名校验或最小权限账户。
+- **执行方不在线**：机器关机、睡眠、未登录时任务只会排队等待；有硬时限的任务不能只靠它。
+- **非幂等任务重复投递**：同名覆盖、重复投递会重复产生副作用；没有幂等键就不要自动重试。
+- **规模超出单机单队列**：多机调度、大并发、需要负载均衡时，应该上正经的任务队列、SSH 或 CI，别用文件夹硬撑。
+
 ## 已知限制
 
 - **电脑必须开着、且你已登录**。Hammerspoon 跑在你的登录会话里；合盖睡眠、注销、关机时，脚本只会躺在 `inbox/` 里等，不会自己醒来执行。
@@ -298,6 +342,29 @@ Built in one evening, out of frustration:
 2. The grown-up alternative, Tailscale + SSH, was set up next — and stalled on the provider's maintenance read-only state, which blocked device approval. 
 3. So the channel became the file system itself: Hammerspoon folder watching plus a polling scan. First end-to-end test: a script dropped into `inbox/` had its result sitting in `out/` **about 6 seconds** later. No windows, no focus, no keys.
 4. One lesson was paid for that night: a hung `hs` CLI process once blocked the execution queue for minutes. Rule since then — talk to Hammerspoon through its config and console, not the CLI; and this project deliberately depends on nothing but file drops plus a timer.
+
+## Generalizing the pattern
+
+This project is one instance of a transferable pattern, in four parts:
+
+### 1. Principle
+
+- **Decouple the command channel with a folder mailbox**: producer and executor never talk directly; they share a directory contract — `inbox/` to submit, `out/` for receipts, `done/` for archive, a ledger for the full history. Either side can restart or be reimplemented without breaking the contract.
+- **Reuse a channel you already have**: whoever can write files can submit work. No new port, no new keys, no new network reachability to maintain — the whole channel is one folder.
+- **On disk = contract**: task, output, and exit code are all persisted, so everything is auditable, replayable, and debuggable — no fragile implicit state like window focus or synthetic keystrokes.
+- **Contain uncertainty with mechanisms**: write-completion detection (size unchanged across two scans), serial queueing, and timeout kills handle half-written files, resource contention, and one stuck task blocking the queue.
+
+### 2. Scenario family
+
+The same principle covers a family of problems; only the producer and payload change: AI assistants that can write files but not run commands (this project); file-arrival automation (transcode/import whatever lands in a folder); bridging a file-only tool to a command-only tool; human-in-the-loop approval queues; offline queueing (submit anytime, run when the machine wakes); and audit-first batch jobs where every input, output, and exit code is kept.
+
+### 3. Path variants
+
+Each piece can be swapped without changing the principle: **watching** via path watcher + polling fallback (here), launchd `WatchPaths`, systemd `.path`, inotify, or pure polling; **payload** as executable scripts (most flexible, most risk), structured task files (e.g. JSON) executed against an allowlist (safer when producers aren't fully trusted), or the data file itself; **execution policy** serial or bounded-parallel, with priorities, timeouts, retries, and unique names / idempotency keys; **receipts** as log files (here), status/heartbeat files, notifications, or database writes; **placement** in a local login session (here), or on an always-on server, NAS, or container volume — which decides whether jobs run while your machine sleeps.
+
+### 4. Failure boundaries
+
+Don't use this pattern, or harden it first, when: the task needs **real-time interaction** (streaming, a TTY, mid-run confirmation) — a mailbox is asynchronous; the **inbox is writable by anyone untrusted** — write access *is* code execution as you, so a synced/shared inbox hands that power to everyone, and you need allowlisted tasks, signature checks, or a least-privilege account; the **executor may be offline** (asleep, logged out) and the job has a hard deadline; the task is **non-idempotent** and could be submitted twice — no idempotency key, no automatic retries; or the scale is **multi-machine / high-concurrency**, where a real job queue, SSH, or CI is the right tool.
 
 ## Known limitations
 
