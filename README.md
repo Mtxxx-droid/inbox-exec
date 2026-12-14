@@ -195,6 +195,7 @@ Thu Jan  1 12:00:00 ... 2026
 - **落盘即契约**：任务原件、输出、退出码都落盘，可审计、可重放、失败可定位；不靠窗口焦点和合成输入这类易碎的隐式状态。
 - **把不确定性关进机制里**：写完检测（大小两次不变才执行）、串行排队、超时强杀——分别对付「读到半截文件」「并发抢资源」「一个任务挂死堵全队」。
 - **通道健康与任务健康是两件事**：必须有独立于任务的心跳信号，区分「执行器死了」和「某个 job 卡住了」——没有心跳时两种故障长得一模一样，处置却完全相反（重载配置 vs 等超时/杀 job）。诊断动作本身也是任务，同样受串行与超时约束：探针限界（已知路径、自带超时、禁无界扫描）与主任务同规矩。心跳只证明执行器活着，不证明 job 在推进（`busy=true` 且 `current` 不变超过超时阈值仍要靠超时强杀）；心跳文件被同步盘/共享目录放大时时间戳不可信；机器睡眠时心跳过期是正常态，不能据此判故障重启。判活阈值取心跳间隔的 2 倍（本项目 30 秒心跳 → 60 秒判活）。
+- **权限边界即观测边界**：脚本继承宿主进程（Hammerspoon）的系统权限（TCC），执行器能跑通不等于能看全。宿主未获「完全磁盘访问」时，受保护区域（`~/Library/Containers`、Group Containers、Mail/Messages、浏览器配置、废纸篓等）读不到或量不准，`du` 一类统计会静默少算——「没测到」不能当「不存在」。场景族：一切借宿主进程权限执行的通道（本执行器、IDE 终端、自动化 App、launchd 任务）做盘点/瘦身/审计时；路径变体：给宿主开完全磁盘访问（等于把该权限给所有投递脚本，须按 SECURITY.md 权衡）、改看系统「储存空间」明细、或在报告里显式标注盲区；失效边界：权限状态随系统版本与用户授权变化，旧结论不可沿用，盘点前先实测一个受保护路径可读再下结论。
 
 ### 2. 场景族
 
@@ -228,6 +229,7 @@ Thu Jan  1 12:00:00 ... 2026
 - **执行方不在线**：机器关机、睡眠、未登录时任务只会排队等待；有硬时限的任务不能只靠它。
 - **非幂等任务重复投递**：同名覆盖、重复投递会重复产生副作用；没有幂等键就不要自动重试。
 - **规模超出单机单队列**：多机调度、大并发、需要负载均衡时，应该上正经的任务队列、SSH 或 CI，别用文件夹硬撑。
+- **拿执行器读数做全盘结论**：宿主无完全磁盘访问时，受保护区域的占用读不到/少算，凭此断言「无大占用」是假阴性；先补权限、换系统明细，或把盲区写进结论。
 
 ## 已知限制
 
@@ -237,6 +239,7 @@ Thu Jan  1 12:00:00 ... 2026
 - **结果靠轮询读回**。没有推送通知；投递方先看 `heartbeat.txt` 判活，再去 `out/` 看日志（或看 `executor.log` 的 `done` 行）确认完成。
 - **同名覆盖**。同名脚本的 `out` 日志会被新一次执行覆盖，见「怎么用」里的唯一命名提示。
 - **仅 macOS**。依赖 Hammerspoon，没有 Windows / Linux 版本。
+- **权限继承 Hammerspoon**。脚本以 Hammerspoon 的 TCC 权限运行；未给它「完全磁盘访问」时，`~/Library/Containers`、Group Containers、Mail/Messages、浏览器配置、废纸篓等区域读不到或量不准。做全盘瘦身/占用盘点前先确认权限或改看系统「储存空间」明细，不要凭执行器读数断言这些区域无大占用。
 
 ## 安全
 
@@ -365,6 +368,7 @@ This project is one instance of a transferable pattern, in four parts:
 - **On disk = contract**: task, output, and exit code are all persisted, so everything is auditable, replayable, and debuggable — no fragile implicit state like window focus or synthetic keystrokes.
 - **Contain uncertainty with mechanisms**: write-completion detection (size unchanged across two scans), serial queueing, and timeout kills handle half-written files, resource contention, and one stuck task blocking the queue.
 - **Channel health and job health are different things**: you need a heartbeat signal independent of any job to tell "the executor is dead" from "one job is stuck" — without it the two failures look identical while demanding opposite responses (reload the config vs wait for the timeout / kill the job). Diagnostics are jobs too, bound by the same serial and timeout rules: bound your probes (known paths, own timeout, no unbounded scans). A heartbeat only proves the executor is alive, not that a job is progressing (`busy=true` with an unchanged `current` past the timeout still needs the timeout kill); timestamps are untrustworthy if the heartbeat file is amplified by a sync/shared folder; a stale heartbeat while the machine sleeps is normal, not a fault to restart over. Set the liveness threshold to twice the heartbeat interval (here: 30 s heartbeat → 60 s liveness).
+- **The permission boundary is the observation boundary**: scripts inherit the host process's (Hammerspoon's) system permissions (TCC); a channel that runs fine does not necessarily see everything. Without Full Disk Access for the host, protected areas (`~/Library/Containers`, Group Containers, Mail/Messages, browser profiles, Trash, …) are unreadable or under-measured — `du`-style totals silently undercount, and "not measured" must never be read as "not there". Scenario family: any channel executing under a host process's permissions (this executor, IDE terminals, automation apps, launchd jobs) used for inventory/cleanup/audit. Path variants: grant the host Full Disk Access (which grants it to every submitted script — weigh per SECURITY.md), consult the system's Storage breakdown instead, or state the blind spot explicitly in the report. Failure boundary: permission state changes with OS versions and user grants, so never reuse an old conclusion — probe one protected path before concluding.
 
 ### 2. Scenario family
 
@@ -377,6 +381,7 @@ Each piece can be swapped without changing the principle: **watching** via path 
 ### 4. Failure boundaries
 
 Don't use this pattern, or harden it first, when: the task needs **real-time interaction** (streaming, a TTY, mid-run confirmation) — a mailbox is asynchronous; the **inbox is writable by anyone untrusted** — write access *is* code execution as you, so a synced/shared inbox hands that power to everyone, and you need allowlisted tasks, signature checks, or a least-privilege account; the **executor may be offline** (asleep, logged out) and the job has a hard deadline; the task is **non-idempotent** and could be submitted twice — no idempotency key, no automatic retries; or the scale is **multi-machine / high-concurrency**, where a real job queue, SSH, or CI is the right tool.
+- **Drawing whole-disk conclusions from executor readings**: without Full Disk Access on the host, protected areas are unreadable or undercounted, and "no large usage there" is a false negative; fix permissions, use the system breakdown, or write the blind spot into the conclusion.
 
 ## Known limitations
 
@@ -386,6 +391,7 @@ Don't use this pattern, or harden it first, when: the task needs **real-time int
 - **Poll to get results.** No push notifications — check `heartbeat.txt` for liveness first, then `out/` or the `done` lines in `executor.log`.
 - **Same name, overwritten log.** See the unique-naming tip under Usage.
 - **macOS only.** Built on Hammerspoon; no Windows/Linux version.
+- **Permissions are Hammerspoon's.** Scripts run with Hammerspoon's TCC permissions; without Full Disk Access for it, `~/Library/Containers`, Group Containers, Mail/Messages, browser profiles and Trash are unreadable or under-measured. Before whole-disk cleanup/inventory, check permissions or use the system Storage breakdown — don't conclude those areas hold nothing from executor readings alone.
 
 ## Security
 
