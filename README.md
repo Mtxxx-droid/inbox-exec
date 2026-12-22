@@ -242,6 +242,7 @@ Thu Jan  1 12:00:00 ... 2026
 - **电脑必须开着、且你已登录**。Hammerspoon 跑在你的登录会话里；合盖睡眠、注销、关机时，脚本只会躺在 `inbox/` 里等，不会自己醒来执行。
 - **只认 `.sh`**。`inbox/` 里的其他文件（包括隐藏文件）会被忽略，不会报错，也不会执行。
 - **串行执行**。一次一个脚本；一个脚本挂住，后面的全部排队——唯一的兜底是 10 分钟超时强杀。投长任务前请想清楚它会不会堵住后面的活。
+- **等待输入的脚本会堵死单队列（2026-12-23 实测）**：原理——串行队列前没有人坐在终端前，任何读标准输入的命令（交互式 CLI、确认提示、分页器）都会一直等下去，直到 10 分钟超时强杀，后面排队的活全部陪等；场景族——一切无人值守单队列执行器（文件夹信箱、定时脚本、CI 步骤）里调用可能交互的命令行工具；路径变体——投递脚本里给这类命令显式关输入（`cmd </dev/null`）、加非交互参数（如 `--yes` / `--non-interactive`，以工具自身文档为准），并给单个命令设比队列超时更短的时限，让它自己先失败退出、把队列还回来；失效边界——关输入只治「等输入」，治不了死循环、等锁、等网络，这几类仍靠超时强杀与日志定位；确需输入的任务不适合进无人值守队列，应改成参数或文件传入。
 - **结果靠轮询读回**。没有推送通知；投递方先看 `heartbeat.txt` 判活，再去 `out/` 看日志（或看 `executor.log` 的 `done` 行）确认完成。
 - **同名覆盖**。同名脚本的 `out` 日志会被新一次执行覆盖，见「怎么用」里的唯一命名提示。
 - **仅 macOS**。依赖 Hammerspoon，没有 Windows / Linux 版本。
@@ -400,6 +401,7 @@ Don't use this pattern, or harden it first, when: the task needs **real-time int
 - **The machine must be awake and you must be logged in.** Hammerspoon lives in your login session; scripts dropped while the Mac is asleep or logged out simply wait in `inbox/`.
 - **`.sh` only.** Anything else in `inbox/` (including hidden files) is ignored.
 - **Serial execution.** One stuck script blocks the queue; the only safety net is the 10-minute timeout kill.
+- **A script waiting on input deadlocks the single queue (observed 2026-12-23)**: principle — nobody sits at the terminal in front of a serial queue, so any command that reads stdin (interactive CLI, confirmation prompt, pager) waits until the 10-minute timeout kill, and everything queued behind it waits too; scenario family — calling possibly-interactive CLI tools from any unattended single-queue executor (folder inbox, scheduled scripts, CI steps); path variants — close stdin explicitly for such commands in dropped scripts (`cmd </dev/null`), pass non-interactive flags (e.g. `--yes` / `--non-interactive`, per the tool's own docs), and give the single command a shorter deadline than the queue timeout so it fails fast and hands the queue back; failure boundary — closing stdin only cures waiting-for-input, not infinite loops, lock waits, or network waits, which still rely on the timeout kill and the log; tasks that genuinely need input do not belong in an unattended queue — pass parameters or files instead.
 - **Poll to get results.** No push notifications — check `heartbeat.txt` for liveness first, then `out/` or the `done` lines in `executor.log`.
 - **Same name, overwritten log.** See the unique-naming tip under Usage.
 - **macOS only.** Built on Hammerspoon; no Windows/Linux version.
